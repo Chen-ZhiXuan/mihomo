@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	_ "unsafe"
@@ -84,7 +85,9 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 func ApplyConfig(cfg *config.Config, force bool) {
 	mux.Lock()
 	defer mux.Unlock()
-	log.SetLevel(cfg.General.LogLevel)
+	if log.Level() != cfg.General.LogLevel {
+		log.SetLevel(cfg.General.LogLevel)
+	}
 
 	tunnel.OnSuspend()
 
@@ -102,7 +105,8 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
+	updateDNS(cfg.DNS, cfg.General.IPv6, cfg.ProxyIPPool)
+	registerProxyHosts(cfg.Proxies, nil)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	updateTun(cfg.General) // tun should not care "force"
@@ -113,6 +117,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	initInnerTcp()
 	loadProvider(cfg.Providers)
+	registerProxyHosts(nil, cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
 	runtime.GC()
@@ -235,12 +240,76 @@ func updateNTP(c *config.NTP) {
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+func closeProxyPoolResolver() {
+	if old, ok := resolver.ProxyServerHostResolver.(*resolver.ProxyPoolResolver); ok && old != nil {
+		old.Close()
+	}
+}
+
+func extractProxyHost(p C.Proxy) string {
+	if p == nil {
+		return ""
+	}
+	addr := strings.TrimSpace(p.Addr())
+	if addr == "" {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+	return host
+}
+
+func collectProxyHosts(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) []string {
+	var hosts []string
+	for _, p := range proxies {
+		if host := extractProxyHost(p); host != "" {
+			hosts = append(hosts, host)
+		}
+	}
+	for _, pv := range providers {
+		if pv == nil {
+			continue
+		}
+		for _, p := range pv.Proxies() {
+			if host := extractProxyHost(p); host != "" {
+				hosts = append(hosts, host)
+			}
+		}
+	}
+	return hosts
+}
+
+func registerProxyHosts(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+	pool, ok := resolver.ProxyServerHostResolver.(*resolver.ProxyPoolResolver)
+	if !ok || pool == nil {
+		return
+	}
+	if hosts := collectProxyHosts(proxies, providers); len(hosts) > 0 {
+		pool.RegisterProxyHosts(hosts)
+	}
+}
+
+func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoolConfig) {
+	closeProxyPoolResolver()
+
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
-		resolver.ProxyServerHostResolver = nil
+		if proxyPoolCfg.Enable {
+			resolver.ProxyServerHostResolver = resolver.NewProxyPoolResolver(resolver.SystemResolver, proxyPoolCfg)
+		} else {
+			resolver.ProxyServerHostResolver = nil
+		}
 		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil, nil)
 		return
@@ -286,10 +355,16 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	resolver.DefaultService = s
 	resolver.UseSystemHosts = c.UseSystemHosts
 
+	var proxyBase resolver.Resolver
 	if r.ProxyResolver.Invalid() {
-		resolver.ProxyServerHostResolver = r.ProxyResolver
+		proxyBase = r.ProxyResolver
 	} else {
-		resolver.ProxyServerHostResolver = r.Resolver
+		proxyBase = r.Resolver
+	}
+	if proxyPoolCfg.Enable {
+		resolver.ProxyServerHostResolver = resolver.NewProxyPoolResolver(proxyBase, proxyPoolCfg)
+	} else {
+		resolver.ProxyServerHostResolver = proxyBase
 	}
 
 	if r.DirectResolver.Invalid() {
@@ -530,6 +605,7 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	closeProxyPoolResolver()
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

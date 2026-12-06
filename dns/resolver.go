@@ -117,6 +117,65 @@ func (r *Resolver) LookupIPv6(ctx context.Context, host string) ([]netip.Addr, e
 	return r.lookupIP(ctx, host, D.TypeAAAA)
 }
 
+func (r *Resolver) LookupIPUncached(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	if r == nil || !r.Invalid() {
+		return nil, resolver.ErrIPNotFound
+	}
+	ch := make(chan []netip.Addr, 1)
+	go func() {
+		defer close(ch)
+		ip, err := r.lookupIPUncached(ctx, host, D.TypeAAAA)
+		if err != nil {
+			return
+		}
+
+		ch <- ip
+	}()
+
+	ips, err = r.lookupIPUncached(ctx, host, D.TypeA)
+	var waitIPv6 *time.Timer
+	if r.ipv6Timeout > 0 {
+		waitIPv6 = time.NewTimer(r.ipv6Timeout)
+	} else {
+		waitIPv6 = time.NewTimer(100 * time.Millisecond)
+	}
+	defer waitIPv6.Stop()
+	select {
+	case ipv6s, open := <-ch:
+		if !open && err != nil {
+			return nil, resolver.ErrIPNotFound
+		}
+		ips = append(ips, ipv6s...)
+	case <-waitIPv6.C:
+		// wait ipv6 result
+	case <-ctx.Done():
+		if len(ips) == 0 {
+			return nil, ctx.Err()
+		}
+	}
+
+	if len(ips) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		return nil, resolver.ErrIPNotFound
+	}
+
+	return ips, nil
+}
+
+// LookupIPv4Uncached request with TypeA bypassing DNS cache
+func (r *Resolver) LookupIPv4Uncached(ctx context.Context, host string) ([]netip.Addr, error) {
+	return r.lookupIPUncached(ctx, host, D.TypeA)
+}
+
+// LookupIPv6Uncached request with TypeAAAA bypassing DNS cache
+func (r *Resolver) LookupIPv6Uncached(ctx context.Context, host string) ([]netip.Addr, error) {
+	return r.lookupIPUncached(ctx, host, D.TypeAAAA)
+}
+
+var _ resolver.UncachedResolver = (*Resolver)(nil)
+
 func (r *Resolver) shouldIPFallback(ip netip.Addr) bool {
 	for _, filter := range r.fallbackIPFilters {
 		if filter.MatchIp(ip) {
@@ -201,7 +260,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 				return
 			}
 
-			if cache {
+			if cache && r.cache != nil {
 				putMsgToCache(r.cache, q, result)
 			}
 		}()
@@ -360,6 +419,41 @@ func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (i
 	query.SetQuestion(D.Fqdn(host), dnsType)
 
 	msg, err := r.ExchangeContext(ctx, query)
+	if err != nil {
+		return []netip.Addr{}, err
+	}
+
+	ips = msgToIP(msg)
+	ipLength := len(ips)
+	if ipLength == 0 {
+		return []netip.Addr{}, resolver.ErrIPNotFound
+	}
+
+	return
+}
+
+func (r *Resolver) lookupIPUncached(ctx context.Context, host string, dnsType uint16) (ips []netip.Addr, err error) {
+	if r == nil || !r.Invalid() {
+		return []netip.Addr{}, resolver.ErrIPNotFound
+	}
+
+	ip, err := netip.ParseAddr(host)
+	if err == nil {
+		ip = ip.Unmap()
+		isIPv4 := ip.Is4()
+		if dnsType == D.TypeAAAA && !isIPv4 {
+			return []netip.Addr{ip}, nil
+		} else if dnsType == D.TypeA && isIPv4 {
+			return []netip.Addr{ip}, nil
+		} else {
+			return []netip.Addr{}, resolver.ErrIPVersion
+		}
+	}
+
+	query := &D.Msg{}
+	query.SetQuestion(D.Fqdn(host), dnsType)
+
+	msg, err := r.exchangeWithoutCache(ctx, query)
 	if err != nil {
 		return []netip.Addr{}, err
 	}

@@ -199,6 +199,7 @@ type Config struct {
 	IPTables      *IPTables
 	NTP           *NTP
 	DNS           *DNS
+	ProxyIPPool   resolver.ProxyIPPoolConfig
 	Hosts         *trie.DomainTrie[resolver.HostValue]
 	Profile       *Profile
 	Rules         []C.Rule
@@ -254,6 +255,21 @@ type RawFallbackFilter struct {
 	IPCIDR    []string `yaml:"ipcidr" json:"ipcidr"`
 	Domain    []string `yaml:"domain" json:"domain"`
 	GeoSite   []string `yaml:"geosite" json:"geosite"`
+}
+
+type RawProxyIPPool struct {
+	Enable           *bool `yaml:"enable" json:"enable"`
+	SampleCount      int   `yaml:"sample-count" json:"sample-count"`
+	SampleInterval   int   `yaml:"sample-interval" json:"sample-interval"`
+	MinPoolSize      int   `yaml:"min-pool-size" json:"min-pool-size"`
+	MaxPoolSize      int   `yaml:"max-pool-size" json:"max-pool-size"`
+	IPTTL            int   `yaml:"ip-ttl" json:"ip-ttl"`
+	ProbeTimeout     int   `yaml:"probe-timeout" json:"probe-timeout"`
+	ProbeAttempts    int   `yaml:"probe-attempts" json:"probe-attempts"`
+	BaseCooldown     int   `yaml:"base-cooldown" json:"base-cooldown"`
+	MaxCooldown      int   `yaml:"max-cooldown" json:"max-cooldown"`
+	RaceCount        int   `yaml:"race-count" json:"race-count"`
+	RaceStaggerDelay int   `yaml:"race-stagger-delay" json:"race-stagger-delay"`
 }
 
 type RawClashForAndroid struct {
@@ -458,6 +474,7 @@ type RawConfig struct {
 	Listeners     []map[string]any          `yaml:"listeners" json:"listeners"`
 	Hosts         map[string]any            `yaml:"hosts" json:"hosts"`
 	DNS           RawDNS                    `yaml:"dns" json:"dns"`
+	ProxyIPPool   RawProxyIPPool            `yaml:"proxy-ip-pool" json:"proxy-ip-pool"`
 	NTP           RawNTP                    `yaml:"ntp" json:"ntp"`
 	Tun           RawTun                    `yaml:"tun" json:"tun"`
 	TuicServer    RawTuicServer             `yaml:"tuic-server" json:"tuic-server"`
@@ -482,6 +499,8 @@ func Parse(buf []byte) (*Config, error) {
 }
 
 func DefaultRawConfig() *RawConfig {
+	defaultProxyIPPool := resolver.DefaultProxyIPPoolConfig()
+	proxyIPPoolEnable := defaultProxyIPPool.Enable
 	return &RawConfig{
 		AllowLan:          false,
 		BindAddress:       "*",
@@ -534,6 +553,20 @@ func DefaultRawConfig() *RawConfig {
 				"www.msftconnecttest.com",
 			},
 			FakeIPFilterMode: C.FilterBlackList,
+		},
+		ProxyIPPool: RawProxyIPPool{
+			Enable:           &proxyIPPoolEnable,
+			SampleCount:      defaultProxyIPPool.SampleCount,
+			SampleInterval:   int(defaultProxyIPPool.SampleInterval / time.Millisecond),
+			MinPoolSize:      defaultProxyIPPool.MinPoolSize,
+			MaxPoolSize:      defaultProxyIPPool.MaxPoolSize,
+			IPTTL:            int(defaultProxyIPPool.IPTTL / time.Second),
+			ProbeTimeout:     int(defaultProxyIPPool.ProbeTimeout / time.Millisecond),
+			ProbeAttempts:    defaultProxyIPPool.ProbeAttempts,
+			BaseCooldown:     int(defaultProxyIPPool.BaseCooldown / time.Second),
+			MaxCooldown:      int(defaultProxyIPPool.MaxCooldown / time.Second),
+			RaceCount:        defaultProxyIPPool.RaceCount,
+			RaceStaggerDelay: int(defaultProxyIPPool.RaceStaggerDelay / time.Millisecond),
 		},
 		NTP: RawNTP{
 			Enable:        false,
@@ -721,6 +754,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		return nil, err
 	}
 	config.DNS = dnsCfg
+	config.ProxyIPPool = parseProxyIPPool(rawCfg.ProxyIPPool)
 
 	err = parseTun(rawCfg.Tun, dnsCfg, config.General)
 	if err != nil {
@@ -875,6 +909,25 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 		EchKey:          cfg.TLS.EchKey,
 		CustomTrustCert: cfg.TLS.CustomTrustCert,
 	}, nil
+}
+
+func parseProxyIPPool(raw RawProxyIPPool) resolver.ProxyIPPoolConfig {
+	cfg := resolver.DefaultProxyIPPoolConfig()
+	if raw.Enable != nil {
+		cfg.Enable = *raw.Enable
+	}
+	cfg.SampleCount = raw.SampleCount
+	cfg.SampleInterval = time.Duration(raw.SampleInterval) * time.Millisecond
+	cfg.MinPoolSize = raw.MinPoolSize
+	cfg.MaxPoolSize = raw.MaxPoolSize
+	cfg.IPTTL = time.Duration(raw.IPTTL) * time.Second
+	cfg.ProbeTimeout = time.Duration(raw.ProbeTimeout) * time.Millisecond
+	cfg.ProbeAttempts = raw.ProbeAttempts
+	cfg.BaseCooldown = time.Duration(raw.BaseCooldown) * time.Second
+	cfg.MaxCooldown = time.Duration(raw.MaxCooldown) * time.Second
+	cfg.RaceCount = raw.RaceCount
+	cfg.RaceStaggerDelay = time.Duration(raw.RaceStaggerDelay) * time.Millisecond
+	return resolver.NormalizeProxyIPPoolConfig(cfg)
 }
 
 func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {

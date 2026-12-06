@@ -50,9 +50,18 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 		network = fmt.Sprintf("%s%d", network, opt.network)
 	}
 
-	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
+	effectiveResolver := opt.resolver
+	if !opt.resolverSet && effectiveResolver == nil {
+		effectiveResolver = resolver.ProxyServerHostResolver
+	}
+
+	ips, port, err := parseAddr(ctx, network, address, effectiveResolver)
 	if err != nil {
 		return nil, err
+	}
+
+	if pool, host, ok := matchProxyPool(network, address, effectiveResolver); ok {
+		return raceProxyDialContext(ctx, pool, network, host, ips, port, opt)
 	}
 
 	tcpConcurrent := GetTcpConcurrent()
@@ -381,10 +390,6 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, "-1", err
-	}
-
-	if preferResolver == nil {
-		preferResolver = resolver.ProxyServerHostResolver
 	}
 
 	var ips []netip.Addr
