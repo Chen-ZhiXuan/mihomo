@@ -11,6 +11,7 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/http"
@@ -47,6 +48,7 @@ func (h *Http) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Me
 	if h.tlsConfig != nil {
 		cc := tls.Client(c, h.tlsConfig)
 		err := cc.HandshakeContext(ctx)
+		resolver.ReportProxyHandshakeResult(ctx, c, err)
 		c = cc
 		if err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", h.addr, err)

@@ -11,6 +11,7 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
 
@@ -48,6 +49,7 @@ func (ss *Socks5) StreamConnContext(ctx context.Context, c net.Conn, metadata *C
 	if ss.tls {
 		cc := tls.Client(c, ss.tlsConfig)
 		err := cc.HandshakeContext(ctx)
+		resolver.ReportProxyHandshakeResult(ctx, c, err)
 		c = cc
 		if err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
@@ -104,6 +106,7 @@ func (ss *Socks5) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	if ss.tls {
 		cc := tls.Client(c, ss.tlsConfig)
 		err = cc.HandshakeContext(ctx)
+		resolver.ReportProxyHandshakeResult(ctx, c, err)
 		if err != nil {
 			return nil, fmt.Errorf("%s connect error: %w", ss.addr, err)
 		}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/resolver"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/transport/jls"
 	"github.com/metacubex/mihomo/transport/restls"
@@ -49,12 +50,17 @@ func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
 }
 
 func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn, error) {
+	report := func(c net.Conn, err error) (net.Conn, error) {
+		resolver.ReportProxyHandshakeResult(ctx, conn, err)
+		return c, err
+	}
+
 	if cfg.ShadowTLS != nil {
 		alpn := cfg.NextProtos
 		if alpn == nil {
 			alpn = shadowtls.DefaultALPN
 		}
-		return shadowtls.NewShadowTLS(ctx, conn, &shadowtls.ShadowTLSOption{
+		return report(shadowtls.NewShadowTLS(ctx, conn, &shadowtls.ShadowTLSOption{
 			Password:          cfg.ShadowTLS.Password,
 			Host:              cfg.Host,
 			Fingerprint:       cfg.FingerPrint,
@@ -65,7 +71,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 			NameCertVerify:    cfg.NameCertVerify,
 			Version:           cfg.ShadowTLS.Version,
 			ALPN:              alpn,
-		})
+		}))
 	}
 	if cfg.Restls != nil {
 		restlsConfig := cfg.Restls.Clone()
@@ -79,18 +85,18 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		} else if cfg.NameCertVerify != "" {
 			restls.SetNameCertVerify(restlsConfig, cfg.NameCertVerify)
 		}
-		return restls.NewRestls(ctx, conn, restlsConfig)
+		return report(restls.NewRestls(ctx, conn, restlsConfig))
 	}
 	if cfg.JLS != nil {
-		return jls.NewClient(ctx, conn, &jls.ClientConfig{
+		return report(jls.NewClient(ctx, conn, &jls.ClientConfig{
 			Config:            *cfg.JLS,
 			ServerName:        cfg.Host,
 			ALPN:              cfg.NextProtos,
 			ClientFingerprint: cfg.ClientFingerprint,
-		})
+		}))
 	}
 	if cfg.TLSMirror != nil {
-		return tlsmirror.Dial(ctx, conn, tlsmirror.ClientConfig{
+		return report(tlsmirror.Dial(ctx, conn, tlsmirror.ClientConfig{
 			Config:             *cfg.TLSMirror,
 			ServerName:         cfg.Host,
 			SkipCertVerify:     cfg.SkipCertVerify,
@@ -103,7 +109,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 			ForwardAddressHint: cfg.Host,
 			ECH:                cfg.ECH,
 			EnrollmentDialer:   cfg.TLSMirrorDialer,
-		})
+		}))
 	}
 
 	tlsConfig, err := cfg.ToStdConfig()
@@ -113,7 +119,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 
 	if clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint); ok {
 		if cfg.Reality != nil {
-			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality)
+			return report(tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality))
 		}
 		tlsConfig := tlsC.UConfig(tlsConfig)
 		err = cfg.ECH.ClientHandleUTLS(ctx, tlsConfig)
@@ -122,6 +128,7 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 		}
 		tlsConn := tlsC.UClient(conn, tlsConfig, clientFingerprint)
 		err = tlsConn.HandshakeContext(ctx)
+		resolver.ReportProxyHandshakeResult(ctx, conn, err)
 		if err != nil {
 			return nil, err
 		}
@@ -139,5 +146,6 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 	tlsConn := tls.Client(conn, tlsConfig)
 
 	err = tlsConn.HandshakeContext(ctx)
+	resolver.ReportProxyHandshakeResult(ctx, conn, err)
 	return tlsConn, err
 }
