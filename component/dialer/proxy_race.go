@@ -97,45 +97,64 @@ func raceProxyDialContext(
 	scope := buildDialScope(opt)
 	probeFn := buildProbeDialFunc(opt)
 
-	candidates := pool.SelectCandidates(network, host, port, scope, ips, probeFn)
-	if len(candidates) == 0 {
-		candidates = ips
+	primary, backup := pool.SelectCandidateWaves(network, host, port, scope, ips, probeFn)
+	primary = dedupeCandidates(primary)
+	backup = dedupeCandidatesExcluding(backup, primary)
+
+	if len(primary) == 0 {
+		if len(backup) > 0 {
+			primary = backup
+			backup = nil
+		} else {
+			primary = dedupeCandidates(ips)
+		}
 	}
-	candidates = dedupeCandidates(candidates)
-	if len(candidates) == 0 {
+	if len(primary) == 0 {
 		return nil, ErrorNoIpAddress
 	}
 
-	candidates = orderCandidatesByPrefer(network, candidates, opt.prefer)
+	primary = orderCandidatesByPrefer(network, primary, opt.prefer)
+	backup = orderCandidatesByPrefer(network, backup, opt.prefer)
 
 	cfg := pool.Config()
 	raceCount := cfg.RaceCount
 	if raceCount <= 0 {
 		raceCount = defaultProxyRaceCount
 	}
-	if raceCount > len(candidates) {
-		raceCount = len(candidates)
-	}
 	stagger := cfg.RaceStaggerDelay
 	if stagger < 0 {
 		stagger = 0
 	}
 
-	wave := candidates[:raceCount]
-	rest := candidates[raceCount:]
+	waveSize := raceCount
+	if waveSize > len(primary) {
+		waveSize = len(primary)
+	}
+
+	wave := primary[:waveSize]
+	restPrimary := primary[waveSize:]
 
 	conn, ok, errs := raceIPs(ctx, pool, network, host, scope, wave, port, opt, stagger)
 	if ok {
 		return conn, nil
 	}
 
-	if len(rest) > 0 && ctx.Err() == nil {
+	if len(restPrimary) > 0 && ctx.Err() == nil {
 		var restErrs []error
-		conn, ok, restErrs = raceIPs(ctx, pool, network, host, scope, rest, port, opt, stagger)
+		conn, ok, restErrs = raceIPs(ctx, pool, network, host, scope, restPrimary, port, opt, stagger)
 		if ok {
 			return conn, nil
 		}
 		errs = append(errs, restErrs...)
+	}
+
+	if len(backup) > 0 && ctx.Err() == nil {
+		var backupErrs []error
+		conn, ok, backupErrs = raceIPs(ctx, pool, network, host, scope, backup, port, opt, stagger)
+		if ok {
+			return conn, nil
+		}
+		errs = append(errs, backupErrs...)
 	}
 
 	if ctx.Err() == nil {
@@ -152,10 +171,11 @@ func raceProxyDialContext(
 }
 
 type raceResult struct {
-	ip   netip.Addr
-	conn net.Conn
-	err  error
-	rtt  time.Duration
+	ip       netip.Addr
+	conn     net.Conn
+	err      error
+	rtt      time.Duration
+	dialedAt time.Time
 }
 
 func raceIPs(
@@ -177,7 +197,7 @@ func raceIPs(
 		conn, err := dialContext(ctx, network, ip, port, opt)
 		if err == nil {
 			pool.RecordDialSuccess(host, port, scope, ip, time.Since(start))
-			return conn, true, nil
+			return resolver.TrackProxyConn(conn, pool, host, port, scope, ip, start), true, nil
 		}
 		if conn != nil {
 			_ = conn.Close()
@@ -203,10 +223,11 @@ func raceIPs(
 			start := time.Now()
 			conn, err := dialContext(raceCtx, network, ip, port, opt)
 			res := raceResult{
-				ip:   ip,
-				conn: conn,
-				err:  err,
-				rtt:  time.Since(start),
+				ip:       ip,
+				conn:     conn,
+				err:      err,
+				rtt:      time.Since(start),
+				dialedAt: start,
 			}
 			select {
 			case results <- res:
@@ -230,7 +251,7 @@ func raceIPs(
 				if res.err == nil {
 					cancel()
 					pool.RecordDialSuccess(host, port, scope, res.ip, res.rtt)
-					return res.conn, true, nil
+					return resolver.TrackProxyConn(res.conn, pool, host, port, scope, res.ip, res.dialedAt), true, nil
 				}
 				if res.conn != nil {
 					_ = res.conn.Close()
@@ -269,7 +290,7 @@ func raceIPs(
 			if res.err == nil {
 				cancel()
 				pool.RecordDialSuccess(host, port, scope, res.ip, res.rtt)
-				return res.conn, true, nil
+				return resolver.TrackProxyConn(res.conn, pool, host, port, scope, res.ip, res.dialedAt), true, nil
 			}
 			if res.conn != nil {
 				_ = res.conn.Close()
@@ -354,6 +375,35 @@ func dedupeCandidates(ips []netip.Addr) []netip.Addr {
 		return ips
 	}
 	seen := make(map[netip.Addr]struct{}, len(ips))
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsValid() {
+			continue
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	return out
+}
+
+func dedupeCandidatesExcluding(ips, exclude []netip.Addr) []netip.Addr {
+	if len(ips) == 0 {
+		return nil
+	}
+	if len(exclude) == 0 {
+		return dedupeCandidates(ips)
+	}
+	seen := make(map[netip.Addr]struct{}, len(exclude)+len(ips))
+	for _, ip := range exclude {
+		ip = ip.Unmap()
+		if ip.IsValid() {
+			seen[ip] = struct{}{}
+		}
+	}
 	out := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
 		ip = ip.Unmap()

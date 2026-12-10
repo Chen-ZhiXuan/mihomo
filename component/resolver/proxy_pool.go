@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/miekg/dns"
@@ -145,6 +147,105 @@ func defaultProxyProbeDial(ctx context.Context, network string, ip netip.Addr, p
 	return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 }
 
+type proxyPoolConn struct {
+	net.Conn
+	pool            *ProxyPoolResolver
+	host            string
+	port            string
+	scope           string
+	ip              netip.Addr
+	dialedAt        time.Time
+	reported        atomic.Bool
+	handshakeFailed atomic.Bool
+}
+
+var (
+	_ net.Conn             = (*proxyPoolConn)(nil)
+	_ N.WithUpstream       = (*proxyPoolConn)(nil)
+	_ N.ReaderWithUpstream = (*proxyPoolConn)(nil)
+	_ N.WriterWithUpstream = (*proxyPoolConn)(nil)
+)
+
+func (c *proxyPoolConn) Upstream() any {
+	return c.Conn
+}
+
+func (c *proxyPoolConn) NetConn() net.Conn {
+	return c.Conn
+}
+
+func (c *proxyPoolConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *proxyPoolConn) WriterReplaceable() bool {
+	return true
+}
+
+// TrackProxyConn wraps conn with metadata about the pooled proxy IP that won TCP dial
+// so upper TLS/REALITY handshake layers can report wire-level handshake outcomes back
+// to pool while preserving Upstream/NetConn/ReaderReplaceable/WriterReplaceable unwrapping.
+func TrackProxyConn(conn net.Conn, pool *ProxyPoolResolver, host, port, scope string, ip netip.Addr, dialedAt time.Time) net.Conn {
+	if conn == nil || pool == nil || !pool.Enabled() || !ip.IsValid() {
+		return conn
+	}
+	return &proxyPoolConn{
+		Conn:     conn,
+		pool:     pool,
+		host:     host,
+		port:     port,
+		scope:    scope,
+		ip:       ip.Unmap(),
+		dialedAt: dialedAt,
+	}
+}
+
+// ReportProxyHandshakeResult reports the outcome of a wire-level TLS/REALITY handshake
+// on conn back to the originating ProxyPoolResolver at most once per connection.
+func ReportProxyHandshakeResult(ctx context.Context, conn net.Conn, err error) {
+	if conn == nil {
+		return
+	}
+	pc, ok := N.FindUpstream[*proxyPoolConn](conn, nil)
+	if !ok || pc == nil || pc.pool == nil {
+		return
+	}
+	if !pc.reported.CompareAndSwap(false, true) {
+		return
+	}
+	if err == nil {
+		pc.pool.RecordHandshakeSuccess(pc.host, pc.port, pc.scope, pc.ip)
+		return
+	}
+	if shouldPenalizeHandshakeError(ctx, err) {
+		pc.handshakeFailed.Store(true)
+		pc.pool.RecordHandshakeFailure(pc.host, pc.port, pc.scope, pc.ip, pc.dialedAt, err)
+	}
+}
+
+func shouldPenalizeHandshakeError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return true
+}
+
+// ProxyConnHandshakeFailed reports whether conn wraps a tracked proxy pool connection
+// that recorded a penalizable wire-level handshake failure.
+func ProxyConnHandshakeFailed(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	pc, ok := N.FindUpstream[*proxyPoolConn](conn, nil)
+	return ok && pc != nil && pc.handshakeFailed.Load()
+}
+
 type lookupFamily uint8
 
 const (
@@ -165,14 +266,17 @@ type ipEntry struct {
 }
 
 type ipHealth struct {
-	ewmaRTT       time.Duration
-	failCount     int
-	cooldownUntil time.Time
-	lastProbe     time.Time
-	probed        bool
-	successCount  int
-	lastSuccess   time.Time
-	lastLossRate  float64
+	ewmaRTT                time.Duration
+	failCount              int
+	cooldownUntil          time.Time
+	lastProbe              time.Time
+	probed                 bool
+	successCount           int
+	lastSuccess            time.Time
+	lastLossRate           float64
+	handshakeFailCount     int
+	handshakeCooldownUntil time.Time
+	lastHandshakeFail      time.Time
 }
 
 type targetState struct {
@@ -418,7 +522,7 @@ func (p *ProxyPoolResolver) lookupWithFamily(ctx context.Context, host string, f
 		if len(staticIPs) > 0 {
 			p.mu.RLock()
 			dp := p.domains[domain]
-			ranked, _ := rankAggregateIPs(dp, staticIPs, time.Now())
+			ranked, _ := p.rankAggregateIPs(dp, staticIPs, time.Now())
 			p.mu.RUnlock()
 			return ranked, nil
 		}
@@ -455,7 +559,7 @@ func (p *ProxyPoolResolver) lookupWithFamily(ctx context.Context, host string, f
 	}
 
 	candidates := collectDomainIPsLocked(dp, family)
-	ranked, allUnhealthy := rankAggregateIPs(dp, candidates, now)
+	ranked, allUnhealthy := p.rankAggregateIPs(dp, candidates, now)
 
 	// Trigger background multi-sample if needed.
 	if len(candidates) > 0 || baseErr == nil {
@@ -481,17 +585,32 @@ func (p *ProxyPoolResolver) lookupWithFamily(ctx context.Context, host string, f
 // filters by address family and Fake-IP rules, ranks healthy candidates ahead of degraded ones,
 // excludes cooled-down IPs when healthy candidates exist, and triggers background sampling/probing.
 func (p *ProxyPoolResolver) SelectCandidates(network, host, port, scope string, resolvedIPs []netip.Addr, probeFn ProxyProbeDialFunc) []netip.Addr {
+	primary, backup := p.SelectCandidateWaves(network, host, port, scope, resolvedIPs, probeFn)
+	if len(backup) == 0 {
+		return primary
+	}
+	out := make([]netip.Addr, 0, len(primary)+len(backup))
+	out = append(out, primary...)
+	out = append(out, backup...)
+	return out
+}
+
+// SelectCandidateWaves merges resolvedIPs into the domain pool (unless host is in static DefaultHosts),
+// filters by address family and Fake-IP rules, partitions healthy candidates into primary (Tier 0/1)
+// and backup (Tier 2 degraded) waves, excludes cooled-down IPs when healthy candidates exist, and
+// triggers background sampling/probing. When no primary IPs exist, backup IPs are promoted to primary.
+func (p *ProxyPoolResolver) SelectCandidateWaves(network, host, port, scope string, resolvedIPs []netip.Addr, probeFn ProxyProbeDialFunc) (primary, backup []netip.Addr) {
 	cleanedResolved := filterByNetworkFamily(sanitizeIPs(resolvedIPs), network)
 
 	if p == nil || !p.cfg.Enable {
-		return cleanedResolved
+		return cleanedResolved, nil
 	}
 	if _, isIP := parseLiteralIP(host); isIP {
-		return cleanedResolved
+		return cleanedResolved, nil
 	}
 	domain := normalizeDomain(host)
 	if domain == "" {
-		return cleanedResolved
+		return cleanedResolved, nil
 	}
 
 	now := time.Now()
@@ -500,16 +619,16 @@ func (p *ProxyPoolResolver) SelectCandidates(network, host, port, scope string, 
 	// only rank/filter the passed resolvedIPs using (host, port, scope, ip) health state.
 	if _, inStatic := searchStaticHosts(host, domain); inStatic {
 		if len(cleanedResolved) == 0 {
-			return nil
+			return nil, nil
 		}
 		p.mu.RLock()
 		var ts *targetState
 		if dp := p.domains[domain]; dp != nil {
 			ts = dp.targets[targetKey{port: port, scope: scope}]
 		}
-		ranked, _ := rankTargetIPs(nil, ts, cleanedResolved, now)
+		primary, backup, _ = p.rankTargetIPWaves(nil, ts, cleanedResolved, now)
 		p.mu.RUnlock()
-		return ranked
+		return primary, backup
 	}
 
 	// Merge all usable (non-Fake-IP) resolvedIPs regardless of address family so the pool
@@ -541,7 +660,8 @@ func (p *ProxyPoolResolver) SelectCandidates(network, host, port, scope string, 
 		}
 	}
 
-	ranked, allUnhealthy := rankTargetIPs(dp, ts, candidates, now)
+	var allUnhealthy bool
+	primary, backup, allUnhealthy = p.rankTargetIPWaves(dp, ts, candidates, now)
 
 	if allUnhealthy && len(candidates) > 0 {
 		// All candidates are in cooldown: trigger immediate background refresh + full re-probe.
@@ -563,11 +683,11 @@ func (p *ProxyPoolResolver) SelectCandidates(network, host, port, scope string, 
 	}
 	p.mu.Unlock()
 
-	return ranked
+	return primary, backup
 }
 
 // RecordDialSuccess records a successful TCP dial to (host, port, scope, ip),
-// resetting failure/cooldown state and updating EWMA RTT.
+// resetting TCP failure/cooldown state and updating EWMA RTT without altering handshake health.
 func (p *ProxyPoolResolver) RecordDialSuccess(host, port, scope string, ip netip.Addr, rtt time.Duration) {
 	if p == nil || !p.cfg.Enable {
 		return
@@ -646,6 +766,114 @@ func (p *ProxyPoolResolver) RecordDialFailure(host, port, scope string, ip netip
 	p.mu.Unlock()
 
 	log.Infoln("[ProxyIPPool] %s IP %s dial failed (fail=%d, cooldown=%s)", formatTargetLabel(domain, port, scope), ip, failCount, formatDuration(cooldown))
+}
+
+// RecordHandshakeSuccess records a successful wire-level TLS/REALITY handshake to
+// (host, port, scope, ip), clearing any handshake failure/cooldown penalty.
+func (p *ProxyPoolResolver) RecordHandshakeSuccess(host, port, scope string, ip netip.Addr) {
+	if p == nil || !p.cfg.Enable {
+		return
+	}
+	if _, isIP := parseLiteralIP(host); isIP {
+		return
+	}
+	ip = ip.Unmap()
+	if !isUsablePoolIP(ip) {
+		return
+	}
+	domain := normalizeDomain(host)
+	if domain == "" {
+		return
+	}
+
+	_, inStatic := searchStaticHosts(host, domain)
+	now := time.Now()
+
+	p.mu.Lock()
+	dp := p.getOrCreateDomainLocked(domain)
+	if !inStatic {
+		p.mergeIPsLocked(dp, []netip.Addr{ip}, now)
+	}
+	ts := dp.getOrCreateTarget(port, scope, nil)
+	h := ts.getOrCreateHealth(ip)
+	h.handshakeFailCount = 0
+	h.handshakeCooldownUntil = time.Time{}
+	h.lastHandshakeFail = time.Time{}
+	h.probed = true
+	h.lastSuccess = now
+	p.mu.Unlock()
+}
+
+// RecordHandshakeFailure records a failed wire-level TLS/REALITY handshake to
+// (host, port, scope, ip), coalescing in-flight connections dialed before the previous
+// handshake failure, applying exponential-backoff handshake cooldown, and triggering
+// background refresh if no healthy IPs remain.
+func (p *ProxyPoolResolver) RecordHandshakeFailure(host, port, scope string, ip netip.Addr, dialedAt time.Time, err error) {
+	if p == nil || !p.cfg.Enable {
+		return
+	}
+	if _, isIP := parseLiteralIP(host); isIP {
+		return
+	}
+	ip = ip.Unmap()
+	if !isUsablePoolIP(ip) {
+		return
+	}
+	domain := normalizeDomain(host)
+	if domain == "" {
+		return
+	}
+
+	_, inStatic := searchStaticHosts(host, domain)
+	now := time.Now()
+
+	p.mu.Lock()
+	dp := p.getOrCreateDomainLocked(domain)
+	ts := dp.getOrCreateTarget(port, scope, nil)
+	h := ts.getOrCreateHealth(ip)
+
+	if !h.lastHandshakeFail.IsZero() && !dialedAt.IsZero() && dialedAt.Before(h.lastHandshakeFail) {
+		h.probed = true
+		minFail := h.handshakeFailCount
+		if minFail < 1 {
+			minFail = 1
+		}
+		if !now.Before(h.handshakeCooldownUntil) {
+			h.handshakeCooldownUntil = now.Add(p.calcCooldown(minFail))
+		}
+		rem := h.handshakeCooldownUntil.Sub(now)
+		if rem < 0 {
+			rem = 0
+		}
+		failCount := h.handshakeFailCount
+		noHealthy := !hasHealthyTargetIPLocked(dp, ts, now)
+		if noHealthy && !inStatic {
+			dp.refreshProbeAll = true
+			p.startSampleLocked(dp)
+		}
+		p.mu.Unlock()
+
+		log.Debugln("[ProxyIPPool] %s IP %s handshake failed (coalesced): %v (hs_fail=%d, cooldown=%s)",
+			formatTargetLabel(domain, port, scope), ip, err, failCount, formatDuration(rem))
+		return
+	}
+
+	h.handshakeFailCount++
+	h.probed = true
+	cooldown := p.calcCooldown(h.handshakeFailCount)
+	h.handshakeCooldownUntil = now.Add(cooldown)
+	h.lastHandshakeFail = now
+	failCount := h.handshakeFailCount
+
+	noHealthy := !hasHealthyTargetIPLocked(dp, ts, now)
+	if noHealthy && !inStatic {
+		dp.refreshProbeAll = true
+		p.startSampleLocked(dp)
+	}
+	p.mu.Unlock()
+
+	log.Infoln("[ProxyIPPool] %s IP %s handshake failed: %v (hs_fail=%d, cooldown=%s)",
+		formatTargetLabel(domain, port, scope), ip, err, failCount, formatDuration(cooldown))
 }
 
 // TriggerRefresh initiates a background multi-sample DNS refresh and active TCP probe
@@ -944,7 +1172,7 @@ func (p *ProxyPoolResolver) probeTargetLoop(dp *domainPool, ts *targetState, bat
 				p.applyProbeResultLocked(ts, res, now)
 			}
 			ts.lastProbe = now
-			logSummary = buildProbeSummaryLocked(dp, ts, now)
+			logSummary = p.buildProbeSummaryLocked(dp, ts, now)
 
 			// Check if additional IPs or a full re-probe were queued while probing.
 			if ts.pendingAll {
@@ -1227,7 +1455,7 @@ func (p *ProxyPoolResolver) evictStaleAndExcessLocked(dp *domainPool, now time.T
 
 	// Cap pool at MaxPoolSize, evicting the worst / oldest entries first.
 	for len(dp.ips) > p.cfg.MaxPoolSize {
-		victim := pickEvictionVictimLocked(dp, now)
+		victim := p.pickEvictionVictimLocked(dp, now)
 		if !victim.IsValid() {
 			break
 		}
@@ -1238,13 +1466,13 @@ func (p *ProxyPoolResolver) evictStaleAndExcessLocked(dp *domainPool, now time.T
 	}
 }
 
-func pickEvictionVictimLocked(dp *domainPool, now time.Time) netip.Addr {
+func (p *ProxyPoolResolver) pickEvictionVictimLocked(dp *domainPool, now time.Time) netip.Addr {
 	var victim netip.Addr
 	var victimScore ipEval
 	first := true
 
 	for ip, entry := range dp.ips {
-		ev := evalAggregateHealth(dp, ip, entry, now)
+		ev := p.evalAggregateHealth(dp, ip, entry, now)
 		if first || isWorseForEviction(ev, victimScore) {
 			victim = ip
 			victimScore = ev
@@ -1260,9 +1488,15 @@ func isWorseForEviction(a, b ipEval) bool {
 	if a.inCooldown != b.inCooldown {
 		return a.inCooldown
 	}
-	// Then highest failCount.
-	if a.failCount != b.failCount {
-		return a.failCount > b.failCount
+	// Then highest total failure count (TCP + handshake).
+	aFails := a.failCount + a.handshakeFailCount
+	bFails := b.failCount + b.handshakeFailCount
+	if aFails != bFails {
+		return aFails > bFails
+	}
+	// Then highest handshake failure count on tie.
+	if a.handshakeFailCount != b.handshakeFailCount {
+		return a.handshakeFailCount > b.handshakeFailCount
 	}
 	// Then highest loss rate.
 	if a.lossRate != b.lossRate {
@@ -1279,54 +1513,62 @@ func isWorseForEviction(a, b ipEval) bool {
 	return a.ip.Compare(b.ip) > 0
 }
 
-type ipEval struct {
-	ip            netip.Addr
-	inCooldown    bool
-	tier          int // 0: clean probed, 1: unprobed, 2: degraded/previously failed
-	ewmaRTT       time.Duration
-	failCount     int
-	lossRate      float64
-	cooldownUntil time.Time
-	lastSeen      time.Time
+func effectiveCooldown(h *ipHealth) time.Time {
+	if h == nil {
+		return time.Time{}
+	}
+	if h.handshakeCooldownUntil.After(h.cooldownUntil) {
+		return h.handshakeCooldownUntil
+	}
+	return h.cooldownUntil
 }
 
-func evalTargetHealth(dp *domainPool, ts *targetState, ip netip.Addr, now time.Time) ipEval {
-	ev := ipEval{ip: ip, tier: 1}
+func (p *ProxyPoolResolver) handshakePenaltyWindow() time.Duration {
+	if p != nil && p.cfg.MaxCooldown > 0 {
+		return p.cfg.MaxCooldown
+	}
+	return DefaultProxyIPPoolConfig().MaxCooldown
+}
+
+func (p *ProxyPoolResolver) hasActiveHandshakePenalty(h *ipHealth, now time.Time) bool {
+	if h == nil || h.handshakeFailCount <= 0 || h.handshakeCooldownUntil.IsZero() {
+		return false
+	}
+	return now.Before(h.handshakeCooldownUntil.Add(p.handshakePenaltyWindow()))
+}
+
+type ipEval struct {
+	ip                 netip.Addr
+	inCooldown         bool
+	tier               int // 0: clean probed, 1: unprobed / handshake probation, 2: degraded/previously failed
+	ewmaRTT            time.Duration
+	failCount          int
+	handshakeFailCount int
+	lossRate           float64
+	cooldownUntil      time.Time
+	tcpCooldown        bool
+	handshakeCooldown  bool
+	lastSeen           time.Time
+}
+
+func (p *ProxyPoolResolver) evalTargetHealth(dp *domainPool, ts *targetState, ip netip.Addr, now time.Time) ipEval {
+	var entry *ipEntry
 	if dp != nil {
-		if entry := dp.ips[ip]; entry != nil {
-			ev.lastSeen = entry.lastSeen
+		entry = dp.ips[ip]
+	}
+	if ts != nil {
+		if h := ts.health[ip]; h != nil {
+			return p.evalFromSingleHealth(ip, entry, h, now)
 		}
 	}
-	if ts == nil {
-		return ev
-	}
-	h := ts.health[ip]
-	if h == nil {
-		return ev
-	}
-
-	ev.ewmaRTT = h.ewmaRTT
-	ev.failCount = h.failCount
-	ev.lossRate = h.lastLossRate
-	ev.cooldownUntil = h.cooldownUntil
-
-	if now.Before(h.cooldownUntil) {
-		ev.inCooldown = true
-		return ev
-	}
-	if !h.probed {
-		ev.tier = 1
-		return ev
-	}
-	if h.failCount == 0 && h.lastLossRate == 0 {
-		ev.tier = 0
-	} else {
-		ev.tier = 2
+	ev := ipEval{ip: ip, tier: 1}
+	if entry != nil {
+		ev.lastSeen = entry.lastSeen
 	}
 	return ev
 }
 
-func evalAggregateHealth(dp *domainPool, ip netip.Addr, entry *ipEntry, now time.Time) ipEval {
+func (p *ProxyPoolResolver) evalAggregateHealth(dp *domainPool, ip netip.Addr, entry *ipEntry, now time.Time) ipEval {
 	ev := ipEval{ip: ip, tier: 1}
 	if entry != nil {
 		ev.lastSeen = entry.lastSeen
@@ -1343,7 +1585,7 @@ func evalAggregateHealth(dp *domainPool, ip netip.Addr, entry *ipEntry, now time
 		if h == nil {
 			continue
 		}
-		if now.Before(h.cooldownUntil) {
+		if now.Before(effectiveCooldown(h)) {
 			cooldownRecords = append(cooldownRecords, h)
 		} else {
 			healthyRecords = append(healthyRecords, h)
@@ -1357,9 +1599,9 @@ func evalAggregateHealth(dp *domainPool, ip netip.Addr, entry *ipEntry, now time
 	// If healthy on at least one (port, scope) target, pick the best healthy record.
 	// This prevents an unreachable scope (e.g. intranet Ethernet) from poisoning a healthy one (Wi-Fi).
 	if len(healthyRecords) > 0 {
-		best := evalFromSingleHealth(ip, entry, healthyRecords[0], now)
+		best := p.evalFromSingleHealth(ip, entry, healthyRecords[0], now)
 		for _, h := range healthyRecords[1:] {
-			cand := evalFromSingleHealth(ip, entry, h, now)
+			cand := p.evalFromSingleHealth(ip, entry, h, now)
 			if healthyLess(cand, best) {
 				best = cand
 			}
@@ -1368,9 +1610,9 @@ func evalAggregateHealth(dp *domainPool, ip netip.Addr, entry *ipEntry, now time
 	}
 
 	// Cooled down on every target where this IP was tried: pick the least-bad cooldown record.
-	best := evalFromSingleHealth(ip, entry, cooldownRecords[0], now)
+	best := p.evalFromSingleHealth(ip, entry, cooldownRecords[0], now)
 	for _, h := range cooldownRecords[1:] {
-		cand := evalFromSingleHealth(ip, entry, h, now)
+		cand := p.evalFromSingleHealth(ip, entry, h, now)
 		if unhealthyLess(cand, best) {
 			best = cand
 		}
@@ -1378,43 +1620,61 @@ func evalAggregateHealth(dp *domainPool, ip netip.Addr, entry *ipEntry, now time
 	return best
 }
 
-func evalFromSingleHealth(ip netip.Addr, entry *ipEntry, h *ipHealth, now time.Time) ipEval {
+func (p *ProxyPoolResolver) evalFromSingleHealth(ip netip.Addr, entry *ipEntry, h *ipHealth, now time.Time) ipEval {
+	effCD := effectiveCooldown(h)
+	tcpCD := now.Before(h.cooldownUntil)
+	hsCD := now.Before(h.handshakeCooldownUntil)
 	ev := ipEval{
-		ip:            ip,
-		ewmaRTT:       h.ewmaRTT,
-		failCount:     h.failCount,
-		lossRate:      h.lastLossRate,
-		cooldownUntil: h.cooldownUntil,
+		ip:                 ip,
+		ewmaRTT:            h.ewmaRTT,
+		failCount:          h.failCount,
+		handshakeFailCount: h.handshakeFailCount,
+		lossRate:           h.lastLossRate,
+		cooldownUntil:      effCD,
+		tcpCooldown:        tcpCD,
+		handshakeCooldown:  hsCD,
 	}
 	if entry != nil {
 		ev.lastSeen = entry.lastSeen
 	}
-	if now.Before(h.cooldownUntil) {
+	if tcpCD || hsCD {
 		ev.inCooldown = true
+		return ev
+	}
+	if p.hasActiveHandshakePenalty(h, now) {
+		ev.tier = 2
 		return ev
 	}
 	if !h.probed {
 		ev.tier = 1
-	} else if h.failCount == 0 && h.lastLossRate == 0 {
-		ev.tier = 0
-	} else {
-		ev.tier = 2
+		return ev
 	}
+	if h.failCount > 0 || h.lastLossRate > 0 {
+		ev.tier = 2
+		return ev
+	}
+	if h.handshakeFailCount > 0 {
+		// Past handshake penalty decay window with clean TCP health: allow Tier 1 probation
+		// so a recovered IP can be re-tested without outranking clean Tier 0 IPs.
+		ev.tier = 1
+		return ev
+	}
+	ev.tier = 0
 	return ev
 }
 
-func rankTargetIPs(dp *domainPool, ts *targetState, ips []netip.Addr, now time.Time) ([]netip.Addr, bool) {
+func (p *ProxyPoolResolver) rankTargetIPWaves(dp *domainPool, ts *targetState, ips []netip.Addr, now time.Time) (primary, backup []netip.Addr, allUnhealthy bool) {
 	if len(ips) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 	evals := make([]ipEval, 0, len(ips))
 	for _, ip := range ips {
-		evals = append(evals, evalTargetHealth(dp, ts, ip, now))
+		evals = append(evals, p.evalTargetHealth(dp, ts, ip, now))
 	}
-	return partitionAndSortEvals(evals)
+	return partitionAndSortEvalWaves(evals)
 }
 
-func rankAggregateIPs(dp *domainPool, ips []netip.Addr, now time.Time) ([]netip.Addr, bool) {
+func (p *ProxyPoolResolver) rankAggregateIPs(dp *domainPool, ips []netip.Addr, now time.Time) ([]netip.Addr, bool) {
 	if len(ips) == 0 {
 		return nil, false
 	}
@@ -1424,12 +1684,16 @@ func rankAggregateIPs(dp *domainPool, ips []netip.Addr, now time.Time) ([]netip.
 		if dp != nil {
 			entry = dp.ips[ip]
 		}
-		evals = append(evals, evalAggregateHealth(dp, ip, entry, now))
+		evals = append(evals, p.evalAggregateHealth(dp, ip, entry, now))
 	}
 	return partitionAndSortEvals(evals)
 }
 
-func partitionAndSortEvals(evals []ipEval) ([]netip.Addr, bool) {
+func partitionAndSortEvalWaves(evals []ipEval) (primary, backup []netip.Addr, allUnhealthy bool) {
+	if len(evals) == 0 {
+		return nil, nil, false
+	}
+
 	healthy := make([]ipEval, 0, len(evals))
 	unhealthy := make([]ipEval, 0, len(evals))
 
@@ -1445,21 +1709,39 @@ func partitionAndSortEvals(evals []ipEval) ([]netip.Addr, bool) {
 		sort.Slice(healthy, func(i, j int) bool {
 			return healthyLess(healthy[i], healthy[j])
 		})
-		out := make([]netip.Addr, len(healthy))
-		for i, ev := range healthy {
-			out[i] = ev.ip
+		for _, ev := range healthy {
+			if ev.tier <= 1 {
+				primary = append(primary, ev.ip)
+			} else {
+				backup = append(backup, ev.ip)
+			}
 		}
-		return out, false
+		if len(primary) == 0 && len(backup) > 0 {
+			primary = backup
+			backup = nil
+		}
+		return primary, backup, false
 	}
 
 	sort.Slice(unhealthy, func(i, j int) bool {
 		return unhealthyLess(unhealthy[i], unhealthy[j])
 	})
-	out := make([]netip.Addr, len(unhealthy))
+	primary = make([]netip.Addr, len(unhealthy))
 	for i, ev := range unhealthy {
-		out[i] = ev.ip
+		primary[i] = ev.ip
 	}
-	return out, true
+	return primary, nil, true
+}
+
+func partitionAndSortEvals(evals []ipEval) ([]netip.Addr, bool) {
+	primary, backup, allUnhealthy := partitionAndSortEvalWaves(evals)
+	if len(backup) == 0 {
+		return primary, allUnhealthy
+	}
+	out := make([]netip.Addr, 0, len(primary)+len(backup))
+	out = append(out, primary...)
+	out = append(out, backup...)
+	return out, allUnhealthy
 }
 
 func healthyLess(a, b ipEval) bool {
@@ -1476,11 +1758,17 @@ func healthyLess(a, b ipEval) bool {
 		}
 		return a.ip.Compare(b.ip) < 0
 	case 1:
+		if a.handshakeFailCount != b.handshakeFailCount {
+			return a.handshakeFailCount < b.handshakeFailCount
+		}
 		if !a.lastSeen.Equal(b.lastSeen) {
 			return a.lastSeen.After(b.lastSeen)
 		}
 		return a.ip.Compare(b.ip) < 0
 	default: // tier 2: degraded/lossy or expired cooldown
+		if a.handshakeFailCount != b.handshakeFailCount {
+			return a.handshakeFailCount < b.handshakeFailCount
+		}
 		if a.lossRate != b.lossRate {
 			return a.lossRate < b.lossRate
 		}
@@ -1504,8 +1792,10 @@ func healthyLess(a, b ipEval) bool {
 }
 
 func unhealthyLess(a, b ipEval) bool {
-	if a.failCount != b.failCount {
-		return a.failCount < b.failCount
+	aFails := a.failCount + a.handshakeFailCount
+	bFails := b.failCount + b.handshakeFailCount
+	if aFails != bFails {
+		return aFails < bFails
 	}
 	if !a.cooldownUntil.Equal(b.cooldownUntil) {
 		return a.cooldownUntil.Before(b.cooldownUntil)
@@ -1528,7 +1818,7 @@ func hasHealthyTargetIPLocked(dp *domainPool, ts *targetState, now time.Time) bo
 			continue
 		}
 		h := ts.health[ip]
-		if h == nil || !now.Before(h.cooldownUntil) {
+		if h == nil || !now.Before(effectiveCooldown(h)) {
 			return true
 		}
 	}
@@ -1790,7 +2080,7 @@ func formatTargetLabel(domain, port, scope string) string {
 	return fmt.Sprintf("%s:%s", domain, port)
 }
 
-func buildProbeSummaryLocked(dp *domainPool, ts *targetState, now time.Time) string {
+func (p *ProxyPoolResolver) buildProbeSummaryLocked(dp *domainPool, ts *targetState, now time.Time) string {
 	if dp == nil || ts == nil || len(dp.ips) == 0 {
 		return ""
 	}
@@ -1801,7 +2091,7 @@ func buildProbeSummaryLocked(dp *domainPool, ts *targetState, now time.Time) str
 		if !isProbeableIP(ip) {
 			continue
 		}
-		ev := evalTargetHealth(dp, ts, ip, now)
+		ev := p.evalTargetHealth(dp, ts, ip, now)
 		if ev.inCooldown {
 			unhealthyEvals = append(unhealthyEvals, ev)
 		} else {
@@ -1818,13 +2108,18 @@ func buildProbeSummaryLocked(dp *domainPool, ts *targetState, now time.Time) str
 
 	healthyParts := make([]string, 0, len(healthyEvals))
 	for _, ev := range healthyEvals {
+		var tags []string
 		if ev.ewmaRTT > 0 {
-			rttStr := formatDuration(ev.ewmaRTT)
-			if ev.lossRate > 0 {
-				healthyParts = append(healthyParts, fmt.Sprintf("%s(%s,loss=%.0f%%)", ev.ip, rttStr, ev.lossRate*100))
-			} else {
-				healthyParts = append(healthyParts, fmt.Sprintf("%s(%s)", ev.ip, rttStr))
-			}
+			tags = append(tags, formatDuration(ev.ewmaRTT))
+		}
+		if ev.lossRate > 0 {
+			tags = append(tags, fmt.Sprintf("loss=%.0f%%", ev.lossRate*100))
+		}
+		if ev.handshakeFailCount > 0 {
+			tags = append(tags, fmt.Sprintf("hs_fail=%d", ev.handshakeFailCount))
+		}
+		if len(tags) > 0 {
+			healthyParts = append(healthyParts, fmt.Sprintf("%s(%s)", ev.ip, strings.Join(tags, ",")))
 		} else {
 			healthyParts = append(healthyParts, ev.ip.String())
 		}
@@ -1836,7 +2131,15 @@ func buildProbeSummaryLocked(dp *domainPool, ts *targetState, now time.Time) str
 		if rem < 0 {
 			rem = 0
 		}
-		unhealthyParts = append(unhealthyParts, fmt.Sprintf("%s(fail=%d,cd=%s)", ev.ip, ev.failCount, formatDuration(rem)))
+		var tags []string
+		if ev.failCount > 0 || ev.handshakeFailCount == 0 {
+			tags = append(tags, fmt.Sprintf("fail=%d", ev.failCount))
+		}
+		if ev.handshakeFailCount > 0 {
+			tags = append(tags, fmt.Sprintf("hs_fail=%d", ev.handshakeFailCount))
+		}
+		tags = append(tags, fmt.Sprintf("cd=%s", formatDuration(rem)))
+		unhealthyParts = append(unhealthyParts, fmt.Sprintf("%s(%s)", ev.ip, strings.Join(tags, ",")))
 	}
 
 	return fmt.Sprintf("[ProxyIPPool] probe %s pool=%d healthy=[%s] unhealthy=[%s]",

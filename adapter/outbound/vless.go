@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/resolver"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/gun"
@@ -348,21 +349,32 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 	return v.dialer.DialContext(ctx, "tcp", v.addr)
 }
 
+func (v *Vless) dialAndStream(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
+	canRetry := v.option.Network != "grpc" && v.option.Network != "xhttp"
+	for attempt := 0; ; attempt++ {
+		rawConn, err := v.dialContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		streamConn, err := v.StreamConnContext(ctx, rawConn, metadata)
+		if err == nil {
+			return streamConn, nil
+		}
+		_ = rawConn.Close()
+		if attempt == 0 && canRetry && ctx.Err() == nil && resolver.ProxyConnHandshakeFailed(rawConn) {
+			continue
+		}
+		return nil, err
+	}
+}
+
 // DialContext implements C.ProxyAdapter
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
-	c, err := v.dialContext(ctx)
+	c, err := v.dialAndStream(ctx, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
-	defer func(c net.Conn) {
-		safeConnClose(c, err)
-	}(c)
-
-	c, err = v.StreamConnContext(ctx, c, metadata)
-	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
-	}
-	return NewConn(c, v), err
+	return NewConn(c, v), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -371,18 +383,13 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		return nil, err
 	}
 
-	c, err := v.dialContext(ctx)
+	c, err := v.dialAndStream(ctx, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
 	}(c)
-
-	c, err = v.StreamConnContext(ctx, c, metadata)
-	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
-	}
 
 	if v.option.XUDP {
 		var globalID [8]byte
