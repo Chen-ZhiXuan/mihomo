@@ -246,6 +246,9 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
 	defer fallbackTicker.Stop()
 
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	results := make(chan dialResult)
 	returned := make(chan struct{})
 	defer close(returned)
@@ -264,7 +267,7 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 				}
 			}
 		}()
-		result.Conn, result.error = dialFn(ctx, network, ips, port, opt)
+		result.Conn, result.error = dialFn(dialCtx, network, ips, port, opt)
 	}
 
 	if len(ipv4s) != 0 {
@@ -329,6 +332,9 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 	if len(ips) == 1 {
 		return dialContext(ctx, network, ips[0], port, opt)
 	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	results := make(chan dialResult)
 	returned := make(chan struct{})
 	defer close(returned)
@@ -347,7 +353,7 @@ func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, 
 	}
 
 	for _, ip := range ips {
-		go racer(ctx, ip)
+		go racer(dialCtx, ip)
 	}
 	var errs []error
 	for i := 0; i < len(ips); i++ {

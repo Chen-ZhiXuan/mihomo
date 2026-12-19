@@ -160,7 +160,15 @@ func SetSniffing(b bool) {
 }
 
 func IsSniffing() bool {
+	configMux.RLock()
+	defer configMux.RUnlock()
 	return sniffingEnable
+}
+
+func getSniffer() (*sniffer.Dispatcher, bool) {
+	configMux.RLock()
+	defer configMux.RUnlock()
+	return snifferDispatcher, sniffingEnable
 }
 
 // TCPIn return fan-in queue
@@ -450,8 +458,8 @@ func handleUDPConn(packet C.PacketAdapter) {
 	key := packet.Key()
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
 		sender := newPacketSender()
-		if sniffingEnable && snifferDispatcher.Enable() {
-			return snifferDispatcher.UDPSniff(packet, sender)
+		if dispatcher, enabled := getSniffer(); enabled && dispatcher != nil && dispatcher.Enable() {
+			return dispatcher.UDPSniff(packet, sender)
 		}
 		return sender
 	})
@@ -534,10 +542,10 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	conn := connCtx.Conn()
 	conn.ResetPeeked() // reset before sniffer
-	if sniffingEnable && snifferDispatcher.Enable() {
+	if dispatcher, enabled := getSniffer(); enabled && dispatcher != nil && dispatcher.Enable() {
 		// Try to sniff a domain when `preHandleMetadata` failed, this is usually
 		// caused by a "Fake DNS record missing" error when enhanced-mode is fake-ip.
-		if snifferDispatcher.TCPSniff(conn, metadata) {
+		if dispatcher.TCPSniff(conn, metadata) {
 			// we now have a domain name
 			preHandleFailed = false
 		}

@@ -125,6 +125,17 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
 		ips = append(ips, ipv6s...)
 	case <-waitIPv6.C:
 		// wait ipv6 result
+	case <-ctx.Done():
+		if len(ips) == 0 {
+			return nil, ctx.Err()
+		}
+	}
+
+	if len(ips) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		return nil, resolver.ErrIPNotFound
 	}
 
 	return ips, nil

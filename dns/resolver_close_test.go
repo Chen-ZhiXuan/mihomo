@@ -133,3 +133,42 @@ func TestExchangeContextNoRetryStormOnCancelAndCloseCancelsInFlight(t *testing.T
 		t.Fatalf("expected no upstream call after Close, got %d", got)
 	}
 }
+
+type ipv4FailIPv6SlowClient struct{}
+
+func (c *ipv4FailIPv6SlowClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	if len(m.Question) > 0 && m.Question[0].Qtype == D.TypeA {
+		return nil, context.DeadlineExceeded
+	}
+	select {
+	case <-time.After(500 * time.Millisecond):
+		return nil, context.DeadlineExceeded
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+func (c *ipv4FailIPv6SlowClient) Address() string  { return "v4fail-v6slow" }
+func (c *ipv4FailIPv6SlowClient) ResetConnection() {}
+
+func TestLookupIPReturnsErrorAndRespectsContextCancel(t *testing.T) {
+	r := NewResolverFromClient(&ipv4FailIPv6SlowClient{})
+	r.ipv6Timeout = 20 * time.Millisecond
+	defer (Resolvers{Resolver: r}).Close()
+
+	ips, err := r.LookupIP(context.Background(), "fail.example")
+	if err == nil || len(ips) != 0 {
+		t.Fatalf("expected error and empty ips when IPv4 fails and IPv6 times out, got ips=%v err=%v", ips, err)
+	}
+
+	r.ipv6Timeout = 2 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = r.LookupIP(ctx, "cancel-fast.example")
+	if err == nil {
+		t.Fatalf("expected error on canceled LookupIP")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("LookupIP ignored ctx cancellation and waited %v", elapsed)
+	}
+}
