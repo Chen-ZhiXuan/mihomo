@@ -13,9 +13,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
+      - name: Determine Release Tag
+        run: |
+          BASE_TAG="$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-proxy-ip-pool' 2>/dev/null || echo v1.19.35)"
+          echo "BASE_TAG=${BASE_TAG}" >> "${GITHUB_ENV}"
+          echo "RELEASE_TAG=${BASE_TAG}-proxy-ip-pool" >> "${GITHUB_ENV}"
       - name: Build Windows amd64
         env:
           CGO_ENABLED: "0"
@@ -26,18 +34,18 @@ jobs:
           SHORT_SHA="${GITHUB_SHA::8}"
           BUILD_TIME="$(date -u)"
           go build -trimpath -tags with_gvisor \
-            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=v1.19.34-proxy-ip-pool-${SHORT_SHA}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}' -w -s -buildid=" \
+            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${RELEASE_TAG}-${SHORT_SHA}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}' -w -s -buildid=" \
             -o mihomo-windows-amd64.exe .
           sha256sum mihomo-windows-amd64.exe > mihomo-windows-amd64.exe.sha256
       - name: Publish Pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete v1.19.34-proxy-ip-pool --yes || true
-          gh release create v1.19.34-proxy-ip-pool \
+          gh release delete "${RELEASE_TAG}" --yes --cleanup-tag || true
+          gh release create "${RELEASE_TAG}" \
             mihomo-windows-amd64.exe \
             mihomo-windows-amd64.exe.sha256 \
             --target feat/proxy-ip-pool \
             --prerelease \
-            --title "Mihomo Proxy IP Pool & Race Dialer (Windows amd64)" \
-            --notes "Built from feat/proxy-ip-pool (${GITHUB_SHA})."
+            --title "Mihomo Proxy IP Pool & Race Dialer (${BASE_TAG}, Windows amd64)" \
+            --notes "Built from feat/proxy-ip-pool (${GITHUB_SHA}) on upstream ${BASE_TAG}."
