@@ -3,6 +3,7 @@ package geodata
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
@@ -14,6 +15,9 @@ var (
 	geoMode        bool
 	geoLoaderName  = "memconservative"
 	geoSiteMatcher = "succinct"
+
+	geoSiteEpoch atomic.Uint64
+	geoIPEpoch   atomic.Uint64
 )
 
 //  geoLoaderName = "standard"
@@ -42,12 +46,25 @@ func SetLoader(newLoader string) {
 }
 
 func SetSiteMatcher(newMatcher string) {
+	var normalized string
 	switch newMatcher {
 	case "mph", "hybrid":
-		geoSiteMatcher = "mph"
+		normalized = "mph"
 	default:
-		geoSiteMatcher = "succinct"
+		normalized = "succinct"
 	}
+	if geoSiteMatcher != normalized {
+		geoSiteMatcher = normalized
+		ReleaseGeoCache()
+	}
+}
+
+func GeoSiteCacheEpoch() uint64 {
+	return geoSiteEpoch.Load()
+}
+
+func GeoIPCacheEpoch() uint64 {
+	return geoIPEpoch.Load()
 }
 
 func Verify(name string) error {
@@ -192,11 +209,23 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	return matcher, nil
 }
 
+// ClearGeoSiteCache invalidates both staging caches and active GEOSITE rules (used after GeoSite.dat updates).
 func ClearGeoSiteCache() {
+	geoSiteEpoch.Add(1)
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
 }
 
+// ClearGeoIPCache invalidates both staging caches and active GEOIP rules (used after GeoIP.dat updates).
 func ClearGeoIPCache() {
+	geoIPEpoch.Add(1)
+	loadGeoIPMatcherSF.Reset()
+}
+
+// ReleaseGeoCache drops global geodata staging caches (raw domain lists and retired matchers)
+// without bumping epochs, so active rules keep direct references to their compiled matchers.
+func ReleaseGeoCache() {
+	loadGeoSiteMatcherListSF.Reset()
+	loadGeoSiteMatcherSF.Reset()
 	loadGeoIPMatcherSF.Reset()
 }

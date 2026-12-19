@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/geodata/router"
@@ -15,12 +16,18 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+type cachedIPMatcher struct {
+	epoch   uint64
+	matcher router.IPMatcher
+}
+
 type GEOIP struct {
 	Base
-	country     string
-	adapter     string
-	noResolveIP bool
-	isSourceIP  bool
+	country       string
+	adapter       string
+	noResolveIP   bool
+	isSourceIP    bool
+	cachedMatcher atomic.Pointer[cachedIPMatcher]
 }
 
 var _ C.Rule = (*GEOIP)(nil)
@@ -179,12 +186,16 @@ func (g *GEOIP) GetIPMatcher() (router.IPMatcher, error) {
 }
 
 func (g *GEOIP) getIPMatcher() (router.IPMatcher, error) {
+	epoch := geodata.GeoIPCacheEpoch()
+	if cached := g.cachedMatcher.Load(); cached != nil && cached.epoch == epoch {
+		return cached.matcher, nil
+	}
 	geoIPMatcher, err := geodata.LoadGeoIPMatcher(g.country)
 	if err != nil {
 		return nil, fmt.Errorf("[GeoIP] %w", err)
 	}
+	g.cachedMatcher.Store(&cachedIPMatcher{epoch: epoch, matcher: geoIPMatcher})
 	return geoIPMatcher, nil
-
 }
 
 func (g *GEOIP) GetRecodeSize() int {

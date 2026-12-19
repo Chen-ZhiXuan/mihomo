@@ -2,10 +2,12 @@ package executor
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,18 +102,29 @@ func ApplyConfig(cfg *config.Config, force bool) {
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
-	updateProxies(cfg.Proxies, cfg.Providers)
-	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	_, oldProviders := updateProxies(cfg.Proxies, cfg.Providers)
+	_, _, oldRuleProviders := updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6, cfg.ProxyIPPool)
+	oldResolver := updateDNS(cfg.DNS, cfg.General.IPv6, cfg.ProxyIPPool)
 	registerProxyHosts(cfg.Proxies, nil)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
+
+	// All global references (tunnel, sniffer, DNS) now point to the new config.
+	// Release retired providers, old DNS caches/transports, and geodata staging caches
+	// before loading new providers to avoid peak memory doubling and duplicate watchers.
+	closeProviders(oldProviders, cfg.Providers)
+	closeProviders(oldRuleProviders, cfg.RuleProviders)
+	releaseResolver(oldResolver)
+	geodata.ReleaseGeoCache()
+	oldProviders = nil
+	oldRuleProviders = nil
+	oldResolver = nil
 
 	tunnel.OnInnerLoading()
 
@@ -120,11 +133,17 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	registerProxyHosts(nil, cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
-	runtime.GC()
 	tunnel.OnRunning()
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+
+	// Two-phase GC + OS page release: first GC queues finalizers on idle retired objects
+	// (e.g. autoCloseProxyAdapter and DNS transports); Gosched lets them run; FreeOSMemory
+	// runs a second GC and returns freed heap pages to the OS (RSS / WorkingSetSize).
+	runtime.GC()
+	runtime.Gosched()
+	debug.FreeOSMemory()
 }
 
 func initInnerTcp() {
@@ -298,8 +317,9 @@ func registerProxyHosts(proxies map[string]C.Proxy, providers map[string]P.Proxy
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoolConfig) {
+func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoolConfig) resolver.Resolver {
 	closeProxyPoolResolver()
+	oldResolver := resolver.DefaultResolver
 
 	if !c.Enable {
 		resolver.DefaultResolver = nil
@@ -312,7 +332,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoo
 		}
 		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil, nil)
-		return
+		return oldResolver
 	}
 
 	ipv6 := c.IPv6 && generalIPv6
@@ -377,18 +397,54 @@ func updateDNS(c *config.DNS, generalIPv6 bool, proxyPoolCfg resolver.ProxyIPPoo
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
 	dns.ReCreateServer(c.Listen, lc, s)
+	return oldResolver
+}
+
+func releaseResolver(r resolver.Resolver) {
+	if r == nil {
+		return
+	}
+	if closer, ok := r.(io.Closer); ok {
+		_ = closer.Close()
+		return
+	}
+	r.ClearCache()
+	r.ResetConnection()
+}
+
+func closeProviders[T P.Provider](oldProviders map[string]T, newProviders map[string]T) {
+	if len(oldProviders) == 0 {
+		return
+	}
+	active := make(map[any]struct{}, len(newProviders))
+	for _, pv := range newProviders {
+		if any(pv) != nil {
+			active[pv] = struct{}{}
+		}
+	}
+	for _, pv := range oldProviders {
+		if any(pv) == nil {
+			continue
+		}
+		if _, stillActive := active[pv]; stillActive {
+			continue
+		}
+		if closer, ok := any(pv).(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 	resolver.DefaultHosts = resolver.NewHosts(tree)
 }
 
-func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
-	tunnel.UpdateProxies(proxies, providers)
+func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) (map[string]C.Proxy, map[string]P.ProxyProvider) {
+	return tunnel.UpdateProxies(proxies, providers)
 }
 
-func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
-	tunnel.UpdateRules(rules, subRules, ruleProviders)
+func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) ([]C.Rule, map[string][]C.Rule, map[string]P.RuleProvider) {
+	return tunnel.UpdateRules(rules, subRules, ruleProviders)
 }
 
 func loadProvider[T P.Provider](providers map[string]T) {

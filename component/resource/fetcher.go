@@ -34,6 +34,7 @@ type Fetcher[V any] struct {
 	onUpdate     func(V)
 	watcher      *fswatch.Watcher
 	loadBufMutex sync.Mutex
+	closed       bool
 	backoff      slowdown.Backoff
 }
 
@@ -130,6 +131,10 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 	f.loadBufMutex.Lock()
 	defer f.loadBufMutex.Unlock()
 
+	if f.closed || f.parser == nil {
+		return lo.Empty[V](), true, nil
+	}
+
 	now := time.Now()
 	if f.hash.Equal(hash) {
 		if updateFile {
@@ -171,6 +176,12 @@ func (f *Fetcher[V]) Close() error {
 	if f.watcher != nil {
 		_ = f.watcher.Close()
 	}
+	f.loadBufMutex.Lock()
+	f.closed = true
+	f.onUpdate = nil
+	f.parser = nil
+	f.bundleFile = nil
+	f.loadBufMutex.Unlock()
 	return nil
 }
 

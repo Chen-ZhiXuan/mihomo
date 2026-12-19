@@ -169,7 +169,9 @@ func (doh *dnsOverHTTPS) Close() (err error) {
 		return nil
 	}
 
-	return doh.closeClient(doh.client)
+	err = doh.closeClient(doh.client)
+	doh.client = nil
+	return err
 }
 
 func (doh *dnsOverHTTPS) ResetConnection() {

@@ -3,6 +3,7 @@ package common
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/component/geodata"
 	_ "github.com/metacubex/mihomo/component/geodata/memconservative"
@@ -12,11 +13,17 @@ import (
 	"github.com/metacubex/mihomo/log"
 )
 
+type cachedDomainMatcher struct {
+	epoch   uint64
+	matcher router.DomainMatcher
+}
+
 type GEOSITE struct {
 	Base
-	country    string
-	adapter    string
-	recodeSize int
+	country       string
+	adapter       string
+	recodeSize    int
+	cachedMatcher atomic.Pointer[cachedDomainMatcher]
 }
 
 func (gs *GEOSITE) RuleType() C.RuleType {
@@ -49,10 +56,15 @@ func (gs *GEOSITE) Payload() string {
 }
 
 func (gs *GEOSITE) GetDomainMatcher() (router.DomainMatcher, error) {
+	epoch := geodata.GeoSiteCacheEpoch()
+	if cached := gs.cachedMatcher.Load(); cached != nil && cached.epoch == epoch {
+		return cached.matcher, nil
+	}
 	matcher, err := geodata.LoadGeoSiteMatcher(gs.country)
 	if err != nil {
 		return nil, fmt.Errorf("load GeoSite data error, %w", err)
 	}
+	gs.cachedMatcher.Store(&cachedDomainMatcher{epoch: epoch, matcher: matcher})
 	return matcher, nil
 }
 

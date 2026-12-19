@@ -113,6 +113,9 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 
 func (bp *baseProvider) Close() error {
 	bp.healthCheck.close()
+	bp.mutex.Lock()
+	bp.proxies = nil
+	bp.mutex.Unlock()
 	return nil
 }
 
@@ -178,7 +181,11 @@ func (pp *proxySetProvider) closeAllConnections() {
 
 func (pp *proxySetProvider) Close() error {
 	_ = pp.baseProvider.Close()
-	return pp.Fetcher.Close()
+	err := pp.Fetcher.Close()
+	pp.mutex.Lock()
+	pp.subscriptionInfo = nil
+	pp.mutex.Unlock()
+	return err
 }
 
 func NewProxySetProvider(name string, interval time.Duration, payload []map[string]any, parser resource.Parser[[]C.Proxy], vehicle P.Vehicle, hc *HealthCheck) (*ProxySetProvider, error) {

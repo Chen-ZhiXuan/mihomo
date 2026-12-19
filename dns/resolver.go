@@ -3,7 +3,9 @@ package dns
 import (
 	"context"
 	"errors"
+	"io"
 	"net/netip"
+	"reflect"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -485,8 +487,14 @@ func (r *Resolver) Invalid() bool {
 }
 
 func (r *Resolver) ClearCache() {
-	if r != nil && r.cache != nil {
+	if r == nil {
+		return
+	}
+	if r.cache != nil {
 		r.cache.Clear()
+	}
+	if dr := r.defaultResolver; dr != nil {
+		dr.ClearCache()
 	}
 }
 
@@ -508,6 +516,60 @@ func (r *Resolver) ResetConnection() {
 		// Forget them again after: a lookup that started while the clients were being reset may be using
 		// a connection from before the change, and requests made after ResetConnection must not join it.
 		r.group.Reset()
+	}
+}
+
+func unwrapDNSClient(c dnsClient) dnsClient {
+	for c != nil {
+		u, ok := c.(interface{ Unwrap() dnsClient })
+		if !ok {
+			break
+		}
+		c = u.Unwrap()
+	}
+	return c
+}
+
+func (r *Resolver) collectCloseClients(seen map[any]struct{}, clients *[]dnsClient) {
+	if r == nil {
+		return
+	}
+	add := func(c dnsClient) {
+		c = unwrapDNSClient(c)
+		if c == nil {
+			return
+		}
+		if reflect.TypeOf(c).Comparable() {
+			if _, ok := seen[c]; ok {
+				return
+			}
+			seen[c] = struct{}{}
+		}
+		*clients = append(*clients, c)
+	}
+	for _, c := range r.main {
+		add(c)
+	}
+	for _, c := range r.fallback {
+		add(c)
+	}
+	for _, p := range r.policy {
+		if p != nil {
+			p.collectClients(add)
+		}
+	}
+	if dr := r.defaultResolver; dr != nil {
+		dr.collectCloseClients(seen, clients)
+	}
+}
+
+func (r *Resolver) resetGroupRecursive() {
+	if r == nil {
+		return
+	}
+	r.group.Reset()
+	if dr := r.defaultResolver; dr != nil {
+		dr.resetGroupRecursive()
 	}
 }
 
@@ -614,6 +676,27 @@ func (rs Resolvers) ResetConnection() {
 	rs.Resolver.ResetConnection()
 	rs.ProxyResolver.ResetConnection()
 	rs.DirectResolver.ResetConnection()
+}
+
+// Close releases caches, in-flight singleflight entries, and underlying DNS transports
+// across all resolvers (including defaultResolver and policy clients) while leaving
+// struct fields non-nil so any concurrent in-flight lookup cannot panic.
+func (rs Resolvers) Close() error {
+	rs.ClearCache()
+	seen := make(map[any]struct{})
+	var clients []dnsClient
+	for _, r := range []*Resolver{rs.Resolver, rs.ProxyResolver, rs.DirectResolver} {
+		r.resetGroupRecursive()
+		r.collectCloseClients(seen, &clients)
+	}
+	for _, c := range clients {
+		if closer, ok := c.(io.Closer); ok {
+			_ = closer.Close()
+		} else {
+			c.ResetConnection()
+		}
+	}
+	return nil
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {
