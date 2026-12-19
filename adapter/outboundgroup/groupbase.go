@@ -234,23 +234,34 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	return proxies
 }
 
+const urlTestConcurrencyLimit = 16
+
 func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
 	var wg sync.WaitGroup
 	var lock sync.Mutex
 	mp := map[string]uint16{}
 	proxies := gb.GetProxies(false)
+	sem := make(chan struct{}, urlTestConcurrencyLimit)
+loop:
 	for _, proxy := range proxies {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
 		proxy := proxy
 		wg.Add(1)
 		go func() {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
 			delay, err := proxy.URLTest(ctx, url, expectedStatus)
 			if err == nil {
 				lock.Lock()
 				mp[proxy.Name()] = delay
 				lock.Unlock()
 			}
-
-			wg.Done()
 		}()
 	}
 	wg.Wait()

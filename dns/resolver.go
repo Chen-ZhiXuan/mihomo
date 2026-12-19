@@ -39,6 +39,8 @@ type result struct {
 }
 
 type Resolver struct {
+	ctx                   context.Context
+	cancel                context.CancelFunc
 	ipv6                  bool
 	ipv6Timeout           time.Duration
 	main                  []dnsClient
@@ -50,6 +52,25 @@ type Resolver struct {
 	cache                 dnsCache
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
+}
+
+func (r *Resolver) baseCtx() context.Context {
+	if r != nil && r.ctx != nil {
+		return r.ctx
+	}
+	return context.Background()
+}
+
+func (r *Resolver) cancelContext() {
+	if r == nil {
+		return
+	}
+	if r.cancel != nil {
+		r.cancel()
+	}
+	if dr := r.defaultResolver; dr != nil {
+		dr.cancelContext()
+	}
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -216,11 +237,11 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	}
 	continueFetch := false
 	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if continueFetch && r.baseCtx().Err() == nil {
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+				bgCtx, cancel := context.WithTimeout(r.baseCtx(), resolver.DefaultDNSTimeout)
 				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
+				_, _ = r.exchangeWithoutCache(bgCtx, m) // ignore result, just for putMsgToCache
 			}()
 		}
 	}()
@@ -245,12 +266,15 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
 func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	if err := r.baseCtx().Err(); err != nil {
+		return nil, err
+	}
 	q := m.Question[0]
 
 	retryNum := 0
-	retryMax := 3
+	const retryMax = 1
 	fn := func() (result *D.Msg, err error) {
-		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
+		queryCtx, cancel := context.WithTimeout(r.baseCtx(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
 		cache := false
 
@@ -270,14 +294,14 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		isIPReq := isIPRequest(q)
 		if isIPReq {
 			cache = true
-			return r.ipExchange(ctx, m)
+			return r.ipExchange(queryCtx, m)
 		}
 
 		if matched := r.matchPolicy(m); len(matched) != 0 {
-			result, cache, err = batchExchange(ctx, matched, m)
+			result, cache, err = batchExchange(queryCtx, matched, m)
 			return
 		}
-		result, cache, err = batchExchange(ctx, r.main, m)
+		result, cache, err = batchExchange(queryCtx, r.main, m)
 		return
 	}
 
@@ -293,19 +317,12 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
 			break
 		default:
-			go func() { // start a retrying monitor in background
-				result := <-ch
-				ret, err, shared := result.Val, result.Err, result.Shared
-				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
-				}
-			}()
 			return nil, ctx.Err()
 		}
 	}
 
 	ret, err, shared := result.Val, result.Err, result.Shared
-	if err != nil && !shared && ret.Opcode < retryMax { // retry
+	if err != nil && !shared && ret.Opcode < retryMax && r.baseCtx().Err() == nil && !errors.Is(err, context.Canceled) { // bounded background retry while resolver is active
 		r.group.DoChan(q.String(), fn)
 	}
 
@@ -686,6 +703,7 @@ func (rs Resolvers) Close() error {
 	seen := make(map[any]struct{})
 	var clients []dnsClient
 	for _, r := range []*Resolver{rs.Resolver, rs.ProxyResolver, rs.DirectResolver} {
+		r.cancelContext()
 		r.resetGroupRecursive()
 		r.collectCloseClients(seen, &clients)
 	}
@@ -700,15 +718,21 @@ func (rs Resolvers) Close() error {
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Resolver{
-		ipv6:  true,
-		main:  []dnsClient{client},
-		cache: Config{}.newCache(),
+		ctx:    ctx,
+		cancel: cancel,
+		ipv6:   true,
+		main:   []dnsClient{client},
+		cache:  Config{}.newCache(),
 	}
 }
 
 func NewResolver(config Config) (rs Resolvers) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defaultResolver := &Resolver{
+		ctx:         ctx,
+		cancel:      cancel,
 		main:        transform(config.Default, nil),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
@@ -779,6 +803,8 @@ func NewResolver(config Config) (rs Resolvers) {
 	}
 
 	r := &Resolver{
+		ctx:         ctx,
+		cancel:      cancel,
 		ipv6:        config.IPv6,
 		main:        cacheTransform(config.Main),
 		cache:       config.newCache(),
@@ -790,6 +816,8 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	if len(config.ProxyServer) != 0 {
 		rs.ProxyResolver = &Resolver{
+			ctx:         ctx,
+			cancel:      cancel,
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.ProxyServer),
 			cache:       config.newCache(),
@@ -800,6 +828,8 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	if len(config.DirectServer) != 0 {
 		rs.DirectResolver = &Resolver{
+			ctx:         ctx,
+			cancel:      cancel,
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.DirectServer),
 			cache:       config.newCache(),

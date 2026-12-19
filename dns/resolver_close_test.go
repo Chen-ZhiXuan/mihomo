@@ -87,3 +87,49 @@ func TestResolversCloseClearsCachesAndClosesWrappedClientsOnce(t *testing.T) {
 		t.Fatalf("expected defaultResolver DNS cache cleared")
 	}
 }
+
+type blockingTestDNSClient struct {
+	calls atomic.Int32
+}
+
+func (c *blockingTestDNSClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	c.calls.Add(1)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (c *blockingTestDNSClient) Address() string  { return "blocking" }
+func (c *blockingTestDNSClient) ResetConnection() {}
+
+func TestExchangeContextNoRetryStormOnCancelAndCloseCancelsInFlight(t *testing.T) {
+	client := &blockingTestDNSClient{}
+	r := NewResolverFromClient(client)
+	rs := Resolvers{Resolver: r}
+
+	q := &D.Msg{}
+	q.SetQuestion("cancel-storm.example.", D.TypeA)
+
+	// Caller cancels immediately: ExchangeContext must NOT spawn a duplicate background fetch.
+	callCtx, callCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer callCancel()
+	if _, err := r.ExchangeContext(callCtx, q); err == nil {
+		t.Fatalf("expected timeout error")
+	}
+
+	// Closing the resolver must cancel the in-flight singleflight query immediately.
+	if err := rs.Close(); err != nil {
+		t.Fatalf("Resolvers.Close failed: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream call (no cancel retry storm), got %d", got)
+	}
+
+	// Subsequent query on closed resolver fails immediately without calling upstream.
+	if _, err := r.ExchangeContext(context.Background(), q); err == nil {
+		t.Fatalf("expected error on closed resolver")
+	}
+	if got := client.calls.Load(); got != 1 {
+		t.Fatalf("expected no upstream call after Close, got %d", got)
+	}
+}
