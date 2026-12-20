@@ -3,6 +3,8 @@ package listener
 import (
 	"fmt"
 	"net"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -719,8 +721,11 @@ func genAddr(host string, port int, allowLan bool) string {
 
 func closeTunListener() {
 	if tunLister != nil {
-		tunLister.Close()
+		_ = tunLister.Close()
 		tunLister = nil
+		runtime.GC()
+		runtime.Gosched()
+		debug.FreeOSMemory()
 	}
 }
 

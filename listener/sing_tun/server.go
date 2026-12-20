@@ -575,6 +575,9 @@ type toIpCidr interface {
 func (l *Listener) updateRule(ruleProvider P.RuleProvider, exclude bool, update bool) {
 	l.ruleUpdateMutex.Lock()
 	defer l.ruleUpdateMutex.Unlock()
+	if l.closed {
+		return
+	}
 	name := ruleProvider.Name()
 	switch rp := ruleProvider.Strategy().(type) {
 	case toIpCidr:
@@ -676,7 +679,10 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 }
 
 func (l *Listener) Close() error {
+	l.ruleUpdateMutex.Lock()
 	l.closed = true
+	l.ruleUpdateMutex.Unlock()
+
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)
@@ -684,7 +690,7 @@ func (l *Listener) Close() error {
 	if l.cDialerInterfaceFinder != nil {
 		dialer.DefaultInterfaceFinder.CompareAndSwap(l.cDialerInterfaceFinder, nil)
 	}
-	return common.Close(
+	err := common.Close(
 		l.ruleUpdateCallbackCloser,
 		l.tunStack,
 		l.tunIf,
@@ -693,6 +699,25 @@ func (l *Listener) Close() error {
 		l.networkUpdateMonitor,
 		l.packageManager,
 	)
+
+	l.ruleUpdateMutex.Lock()
+	l.ruleUpdateCallbackCloser = nil
+	l.tunStack = nil
+	l.tunIf = nil
+	l.autoRedirect = nil
+	l.defaultInterfaceMonitor = nil
+	l.networkUpdateMonitor = nil
+	l.packageManager = nil
+	l.handler = nil
+	l.cDialerInterfaceFinder = nil
+	l.routeAddressMap = nil
+	l.routeExcludeAddressMap = nil
+	l.routeAddressSet = nil
+	l.routeExcludeAddressSet = nil
+	l.dnsServerIp = nil
+	l.ruleUpdateMutex.Unlock()
+
+	return err
 }
 
 func (l *Listener) Config() LC.Tun {
