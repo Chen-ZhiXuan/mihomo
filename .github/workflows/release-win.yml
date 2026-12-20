@@ -1,6 +1,7 @@
 name: Build Windows amd64 Pre-release
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - feat/proxy-ip-pool
